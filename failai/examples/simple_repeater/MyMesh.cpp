@@ -1444,23 +1444,30 @@ void MyMesh::tempBegin() {
 
 void MyMesh::tempLoop() {
   temp_rep.loop();
-  if (!temp_dest_valid) return;
 
+#if TEMP_SEND_DM == 1
   if (temp_sending) {
-    if (millisHasNowPassed(temp_ack_timeout)) {   // ACK negautas laiku
+    if (millisHasNowPassed(temp_ack_timeout)) {
       if (temp_sent_direct) {
-        temp_dest_path_len = OUT_PATH_UNKNOWN;    // tiesioginis kelias nebetinka -> kitas bandymas flood
+        temp_dest_path_len = OUT_PATH_UNKNOWN;
       }
+
       if (temp_attempt < TEMP_MAX_ATTEMPTS) {
         tempSendAttempt();
       } else {
         temp_sending = false;
-        Serial.printf("[TEMP] ACK negautas po %d bandymu, zinute prarasta: %s\n", (int)temp_attempt, temp_msg);
+        Serial.printf(
+          "[TEMP] ACK negautas po %d bandymu, zinute prarasta: %s\n",
+          (int)temp_attempt,
+          temp_msg
+        );
       }
     }
   }
 #endif
+
   if (!temp_sending && temp_rep.hasReport()) {
+
     temp_msg_len = temp_rep.takeReport(temp_msg, sizeof(temp_msg));
     temp_msg_timestamp = getRTCClock()->getCurrentTimeUnique();
 #if TEMP_SEND_CHANNEL == 1
