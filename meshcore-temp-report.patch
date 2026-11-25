@@ -1,0 +1,596 @@
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index 61b6c149e985247b160f8f2039923b6660ec17ff..a4a66047a484eadd274327a1de1d49b7026cf710 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -627,11 +627,23 @@ int MyMesh::searchPeersByHash(const uint8_t *hash) {
+       matching_peer_indexes[n++] = i; // store the INDEXES of matching contacts (for subsequent 'peer' methods)
+     }
+   }
++#ifdef WITH_TEMP_REPORT
++  // TEMP REPORT: companion'as (gavėjas) — kad galėtume iššifruoti jo ACK / PATH atsakymus
++  if (temp_dest_valid && n < MAX_CLIENTS && temp_dest_id.isHashMatch(hash)) {
++    matching_peer_indexes[n++] = TEMP_DEST_PEER_IDX;
++  }
++#endif
+   return n;
+ }
+ 
+ void MyMesh::getPeerSharedSecret(uint8_t *dest_secret, int peer_idx) {
+   int i = matching_peer_indexes[peer_idx];
++#ifdef WITH_TEMP_REPORT
++  if (i == TEMP_DEST_PEER_IDX) {   // TEMP REPORT
++    memcpy(dest_secret, temp_dest_secret, PUB_KEY_SIZE);
++    return;
++  }
++#endif
+   if (i >= 0 && i < acl.getNumClients()) {
+     // lookup pre-calculated shared_secret
+     memcpy(dest_secret, acl.getClientByIdx(i)->shared_secret, PUB_KEY_SIZE);
+@@ -663,6 +675,12 @@ void MyMesh::onAdvertRecv(mesh::Packet *packet, const mesh::Identity &id, uint32
+ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, const uint8_t *secret,
+                             uint8_t *data, size_t len) {
+   int i = matching_peer_indexes[sender_idx];
++#ifdef WITH_TEMP_REPORT
++  if (i == TEMP_DEST_PEER_IDX) {   // TEMP REPORT: companion'o žinutės repeateriui ignoruojamos
++    MESH_DEBUG_PRINTLN("TEMP: ignoring data from companion (type=%d)", (uint32_t)type);
++    return;
++  }
++#endif
+   if (i < 0 || i >= acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
+     MESH_DEBUG_PRINTLN("onPeerDataRecv: invalid peer idx: %d", i);
+     return;
+@@ -768,6 +786,21 @@ bool MyMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const uint8_t
+   // TODO: prevent replay attacks
+   int i = matching_peer_indexes[sender_idx];
+ 
++#ifdef WITH_TEMP_REPORT
++  {  // TEMP REPORT: ACK (flood atveju jis ateina PATH pakete) + kelio įsiminimas
++    bool from_dest = (i == TEMP_DEST_PEER_IDX) ||
++        (i >= 0 && i < acl.getNumClients() && memcmp(acl.getClientByIdx(i)->id.pub_key, temp_dest_id.pub_key, PUB_KEY_SIZE) == 0);
++    if (from_dest && temp_dest_valid) {
++      temp_dest_path_len = mesh::Packet::copyPath(temp_dest_path, path, path_len);
++      MESH_DEBUG_PRINTLN("TEMP: learned path to companion, path_len=%d", (uint32_t)path_len);
++      if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) {
++        tempCheckAck(extra);
++      }
++    }
++    if (i == TEMP_DEST_PEER_IDX) return false;
++  }
++#endif
++
+   if (i >= 0 && i < acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
+     MESH_DEBUG_PRINTLN("PATH to client, path_len=%d", (uint32_t)path_len);
+     auto client = acl.getClientByIdx(i);
+@@ -994,6 +1027,10 @@ void MyMesh::begin(FILESYSTEM *fs) {
+ #if ENV_INCLUDE_GPS == 1
+   applyGpsPrefs();
+ #endif
++
++#ifdef WITH_TEMP_REPORT
++  tempBegin();   // TEMP REPORT
++#endif
+ }
+ 
+ void MyMesh::sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size) {
+@@ -1281,6 +1318,17 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
+       sendNodeDiscoverReq();
+       strcpy(reply, "OK - Discover sent");
+     }
++#ifdef WITH_TEMP_REPORT
++  } else if (strcmp(command, "temp") == 0) {          // TEMP REPORT: būsena
++    temp_rep.formatStatus(reply, 150);
++  } else if (strcmp(command, "temp send") == 0) {     // TEMP REPORT: siųsti dabar
++    if (temp_sending) {
++      strcpy(reply, "Err - jau siunciama");
++    } else {
++      temp_rep.forceReport();
++      strcpy(reply, temp_rep.hasReport() ? "OK - siunciama" : "Err - buferis tuscias");
++    }
++#endif
+   } else{
+     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
+   }
+@@ -1325,6 +1373,10 @@ void MyMesh::loop() {
+     dirty_contacts_expiry = 0;
+   }
+ 
++#ifdef WITH_TEMP_REPORT
++  tempLoop();   // TEMP REPORT
++#endif
++
+   // update uptime
+   uint32_t now = millis();
+   uptime_millis += now - last_millis;
+@@ -1335,6 +1387,171 @@ void MyMesh::loop() {
+ bool MyMesh::hasPendingWork() const {
+ #if defined(WITH_BRIDGE)
+   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
++#endif
++#ifdef WITH_TEMP_REPORT
++  if (temp_sending || temp_rep.isBusy()) return true;   // TEMP REPORT: laukiam ACK / DS18B20 konversijos
+ #endif
+   return _mgr->getOutboundTotal() > 0;
+ }
++
++// =====================================================================================
++//  TEMP REPORT: DS18B20 matavimai kas TEMP_SAMPLE_MIN min., viena žinutė kas TEMP_REPORT_MIN min.
++//  į companion'ą TEMP_DEST_PUBKEY (privati žinutė, kaip iš įprasto kontakto).
++// =====================================================================================
++#ifdef WITH_TEMP_REPORT
++
++void MyMesh::tempBegin() {
++  temp_dest_valid = false;
++#if TEMP_SEND_CHANNEL == 1
++  temp_channel_valid = false;
++  memset(&temp_channel, 0, sizeof(temp_channel));
++  if (strlen(TEMP_CHANNEL_KEY) == TEMP_CHANNEL_KEY_HEX_LEN &&
++      mesh::Utils::fromHex(temp_channel.secret, CIPHER_KEY_SIZE, TEMP_CHANNEL_KEY)) {
++    // MeshCore 16-byte channel keys are stored in the first half of the 32-byte secret;
++    // the remaining 16 bytes stay zero. The channel hash is SHA-256(secret)[0].
++    mesh::Utils::sha256(temp_channel.hash, PATH_HASH_SIZE, temp_channel.secret, PUB_KEY_SIZE);
++    temp_channel_valid = true;
++    Serial.printf("[TEMP] kanalas: %s (%s), hash=%02X\n",
++                  TEMP_CHANNEL_NAME, TEMP_CHANNEL_KEY, temp_channel.hash[0]);
++  } else {
++    Serial.println("[TEMP] KLAIDA: blogas TEMP_CHANNEL_KEY (reikia 32 hex simboliu) - kanalo siuntimas isjungtas");
++  }
++#endif
++  temp_sending = false;
++  temp_sent_direct = false;
++  temp_attempt = 0;
++  temp_msg_len = 0;
++  temp_msg[0] = 0;
++  temp_dest_path_len = OUT_PATH_UNKNOWN;
++  memset(temp_expected_acks, 0, sizeof(temp_expected_acks));
++
++#if TEMP_SEND_DM == 1
++  uint8_t pub[PUB_KEY_SIZE];
++  if (strlen(TEMP_DEST_PUBKEY) == PUB_KEY_SIZE * 2 && mesh::Utils::fromHex(pub, PUB_KEY_SIZE, TEMP_DEST_PUBKEY)) {
++    temp_dest_id = mesh::Identity(pub);
++    self_id.calcSharedSecret(temp_dest_secret, temp_dest_id);
++    temp_dest_valid = true;
++    Serial.printf("[TEMP] DM gavejas: %s (%.8s...)\n", TEMP_DEST_NAME, TEMP_DEST_PUBKEY);
++  } else {
++    Serial.println("[TEMP] KLAIDA: blogas TEMP_DEST_PUBKEY (reikia 64 hex simboliu) - DM siuntimas isjungtas");
++  }
++#else
++  Serial.println("[TEMP] DM siuntimas isjungtas (TEMP_SEND_DM=0)");
++#endif
++
++  temp_rep.begin();
++}
++
++void MyMesh::tempLoop() {
++  temp_rep.loop();
++  if (!temp_dest_valid) return;
++
++  if (temp_sending) {
++    if (millisHasNowPassed(temp_ack_timeout)) {   // ACK negautas laiku
++      if (temp_sent_direct) {
++        temp_dest_path_len = OUT_PATH_UNKNOWN;    // tiesioginis kelias nebetinka -> kitas bandymas flood
++      }
++      if (temp_attempt < TEMP_MAX_ATTEMPTS) {
++        tempSendAttempt();
++      } else {
++        temp_sending = false;
++        Serial.printf("[TEMP] ACK negautas po %d bandymu, zinute prarasta: %s\n", (int)temp_attempt, temp_msg);
++      }
++    }
++  }
++#endif
++  if (!temp_sending && temp_rep.hasReport()) {
++    temp_msg_len = temp_rep.takeReport(temp_msg, sizeof(temp_msg));
++    temp_msg_timestamp = getRTCClock()->getCurrentTimeUnique();
++#if TEMP_SEND_CHANNEL == 1
++    tempSendChannel(temp_msg, temp_msg_len, temp_msg_timestamp);
++#endif
++    temp_attempt = 0;
++    memset(temp_expected_acks, 0, sizeof(temp_expected_acks));
++#if TEMP_SEND_DM == 1
++    if (temp_dest_valid) {
++      self_id.calcSharedSecret(temp_dest_secret, temp_dest_id);   // jei identitetas buvo pakeistas
++      temp_sending = true;
++      tempSendAttempt();
++    }
++#endif
++  }
++}
++
++
++#if TEMP_SEND_CHANNEL == 1
++void MyMesh::tempSendChannel(const char* msg, int msg_len, uint32_t timestamp) {
++  if (!temp_channel_valid || msg == NULL || msg_len <= 0) return;
++
++  // GRP_TXT plaintext: uint32 timestamp + "sender: message".
++  uint8_t data[MAX_GROUP_DATA_LENGTH];
++  memcpy(data, &timestamp, 4);
++  int prefix_len = snprintf((char*)&data[4], sizeof(data) - 4, "%s: ", _prefs.node_name);
++  if (prefix_len < 0 || 4 + prefix_len >= (int)sizeof(data)) {
++    Serial.println("[TEMP] nepavyko suformuoti kanalo zinutes");
++    return;
++  }
++  int copy_len = min(msg_len, (int)sizeof(data) - 4 - prefix_len);
++  memcpy(&data[4 + prefix_len], msg, copy_len);
++
++  mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, temp_channel,
++                                           data, 4 + prefix_len + copy_len);
++  if (pkt == NULL) {
++    Serial.printf("[TEMP] nepavyko sukurti kanalo %s paketo (paketu pool pilnas)\n", TEMP_CHANNEL_NAME);
++    return;
++  }
++
++  // Channel messages are flooded; ACK is not expected.
++  sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
++  Serial.printf("[TEMP] issiusta i kanala %s: %.*s\n", TEMP_CHANNEL_NAME, copy_len, msg);
++}
++#endif
++
++void MyMesh::tempSendAttempt() {
++  uint8_t data[5 + TEMP_MSG_MAX_LEN + 1];
++  memcpy(data, &temp_msg_timestamp, 4);
++  data[4] = (TXT_TYPE_PLAIN << 2) | (temp_attempt & 3);    // tipas + bandymo nr.
++  memcpy(&data[5], temp_msg, temp_msg_len);
++
++  // laukiamas ACK = sha256(timestamp+flags+tekstas, MŪSŲ pub_key) pirmi 4 baitai (taip skaičiuoja companion)
++  mesh::Utils::sha256((uint8_t *)&temp_expected_acks[temp_attempt & 3], 4, data, 5 + temp_msg_len,
++                      self_id.pub_key, PUB_KEY_SIZE);
++  temp_attempt++;
++
++  mesh::Packet* pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, temp_dest_id, temp_dest_secret, data, 5 + temp_msg_len);
++  if (pkt == NULL) {   // paketų pool'as pilnas — bandysim po 5 s
++    temp_sent_direct = false;
++    temp_ack_timeout = futureMillis(5000);
++    Serial.println("[TEMP] paketu pool pilnas, bandysiu veliau");
++    return;
++  }
++
++  if (temp_dest_path_len != OUT_PATH_UNKNOWN) {
++    sendDirect(pkt, temp_dest_path, temp_dest_path_len);
++    temp_sent_direct = true;
++    temp_ack_timeout = futureMillis(TEMP_ACK_TIMEOUT_DIRECT_MS);
++  } else {
++    sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
++    temp_sent_direct = false;
++    temp_ack_timeout = futureMillis(TEMP_ACK_TIMEOUT_FLOOD_MS);
++  }
++  Serial.printf("[TEMP] siunciu (%s, bandymas %d/%d) -> %s: %s\n", temp_sent_direct ? "direct" : "flood",
++                (int)temp_attempt, (int)TEMP_MAX_ATTEMPTS, TEMP_DEST_NAME, temp_msg);
++}
++
++void MyMesh::tempCheckAck(const uint8_t* ack4) {
++  if (!temp_sending) return;
++  for (int a = 0; a < temp_attempt && a < 4; a++) {
++    if (memcmp(ack4, &temp_expected_acks[a], 4) == 0) {
++      temp_sending = false;
++      Serial.printf("[TEMP] ACK gautas (bandymas %d) - zinute pristatyta\n", a + 1);
++      return;
++    }
++  }
++}
++
++void MyMesh::onAckRecv(mesh::Packet* packet, uint32_t ack_crc) {
++  tempCheckAck((const uint8_t *) &ack_crc);   // tiesioginiu (direct) keliu ateinantys ACK
++}
++
++#endif  // WITH_TEMP_REPORT
+diff --git a/examples/simple_repeater/MyMesh.h b/examples/simple_repeater/MyMesh.h
+index dc89325861c3d061f10986c2f1c439f67b7a3b6a..068fd53499022b9732ff17fa9b738cf4d07df5f0 100644
+--- a/examples/simple_repeater/MyMesh.h
++++ b/examples/simple_repeater/MyMesh.h
+@@ -37,6 +37,56 @@
+ #include <helpers/RoutingPolicy.h>
+ #include "RateLimiter.h"
+ 
++// ===== TEMP REPORT (DS18B20 -> companion) =====
++#ifdef WITH_TEMP_REPORT
++  #include "TempReporter.h"
++  #ifndef TEMP_SEND_DM
++    #define TEMP_SEND_DM 1
++  #endif
++  #ifndef TEMP_SEND_CHANNEL
++    #define TEMP_SEND_CHANNEL 1
++  #endif
++  #if TEMP_SEND_DM != 0 && TEMP_SEND_DM != 1
++    #error "TEMP_SEND_DM turi buti 0 arba 1"
++  #endif
++  #if TEMP_SEND_CHANNEL != 0 && TEMP_SEND_CHANNEL != 1
++    #error "TEMP_SEND_CHANNEL turi buti 0 arba 1"
++  #endif
++  #if TEMP_SEND_DM == 0 && TEMP_SEND_CHANNEL == 0
++    #error "Bent vienas siuntimo metodas turi buti ijungtas"
++  #endif
++  #if TEMP_SEND_DM == 1 && !defined(TEMP_DEST_PUBKEY)
++    #error "TEMP_SEND_DM=1: platformio.ini turi nurodyti TEMP_DEST_PUBKEY"
++  #endif
++  #if TEMP_SEND_CHANNEL == 1 && !defined(TEMP_CHANNEL_KEY)
++    #error "TEMP_SEND_CHANNEL=1: platformio.ini turi nurodyti TEMP_CHANNEL_KEY"
++  #endif
++  #ifndef TEMP_DEST_NAME
++    #define TEMP_DEST_NAME      "companion"
++  #endif
++  #ifndef TEMP_MAX_ATTEMPTS
++    #define TEMP_MAX_ATTEMPTS   3        // 1 siuntimas + 2 pakartojimai, jei negautas ACK
++  #endif
++  #ifndef TEMP_ACK_TIMEOUT_FLOOD_MS
++    #define TEMP_ACK_TIMEOUT_FLOOD_MS  30000
++  #endif
++  #ifndef TEMP_ACK_TIMEOUT_DIRECT_MS
++    #define TEMP_ACK_TIMEOUT_DIRECT_MS 12000
++  #endif
++  #if TEMP_MAX_ATTEMPTS < 1 || TEMP_MAX_ATTEMPTS > 4
++    #error "TEMP_MAX_ATTEMPTS turi buti 1..4"
++  #endif
++  #define TEMP_DEST_PEER_IDX   (-2)      // specialus indeksas matching_peer_indexes[] masyve
++  #define TEMP_MSG_MAX_LEN     150
++    #if TEMP_SEND_CHANNEL == 1
++      #ifndef TEMP_CHANNEL_NAME
++        #define TEMP_CHANNEL_NAME "#meshtemp"
++      #endif
++      #define TEMP_CHANNEL_KEY_HEX_LEN 32
++    #endif
++#endif
++// ===== /TEMP REPORT =====
++
+ #ifdef WITH_BRIDGE
+ extern AbstractBridge* bridge;
+ #endif
+@@ -116,6 +166,35 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
+   ESPNowBridge bridge;
+ #endif
+ 
++// ===== TEMP REPORT =====
++#ifdef WITH_TEMP_REPORT
++  TempReporter temp_rep;
++  mesh::Identity temp_dest_id;
++  uint8_t temp_dest_secret[PUB_KEY_SIZE];
++  bool temp_dest_valid;
++  uint8_t temp_dest_path[MAX_PATH_SIZE];
++  uint8_t temp_dest_path_len;            // OUT_PATH_UNKNOWN = kelias nežinomas -> flood
++  char temp_msg[TEMP_MSG_MAX_LEN + 1];
++  int temp_msg_len;
++  uint32_t temp_msg_timestamp;
++  uint8_t temp_attempt;
++  uint32_t temp_expected_acks[4];       // po vieną kiekvienam bandymui (vėluojantis ACK irgi tinka)
++  unsigned long temp_ack_timeout;
++  bool temp_sending;
++  bool temp_sent_direct;
++#if TEMP_SEND_CHANNEL == 1
++  mesh::GroupChannel temp_channel;
++  bool temp_channel_valid;
++  void tempSendChannel(const char* msg, int msg_len, uint32_t timestamp);
++#endif
++
++  void tempBegin();
++  void tempLoop();
++  void tempSendAttempt();
++  void tempCheckAck(const uint8_t* ack4);
++#endif
++// ===== /TEMP REPORT =====
++
+   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
+   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
+   uint8_t handleAnonRegionsReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
+@@ -172,6 +251,9 @@ protected:
+   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
+   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
+   void onControlDataRecv(mesh::Packet* packet) override;
++#ifdef WITH_TEMP_REPORT
++  void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;   // TEMP REPORT
++#endif
+ 
+   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
+ 
+diff --git a/examples/simple_repeater/TempReporter.h b/examples/simple_repeater/TempReporter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0333ea3da697ac160e2f85ea92c0df8d8324ce9
+--- /dev/null
++++ b/examples/simple_repeater/TempReporter.h
+@@ -0,0 +1,158 @@
++#pragma once
++/*
++ * TempReporter.h  —  DS18B20 temperatūros kaupimas MeshCore repeateriui
++ *
++ * Kas 10 min (TEMP_SAMPLE_MIN) nuskaitoma DS18B20 temperatūra ir įrašoma į buferį.
++ * Kas 60 min (TEMP_REPORT_MIN) buferio turinys sujungiamas kabliataškiais
++ * ir atiduodamas MyMesh, kuris išsiunčia jį kaip privačią (DM) žinutę companion'ui.
++ *
++ * Šis failas nežino nieko apie mesh tinklą — tik jutiklis + buferis + laikmačiai.
++ * Visas siuntimas / ACK / pakartojimai yra MyMesh.cpp.
++ */
++
++#include <Arduino.h>
++#include <OneWire.h>
++#include <DallasTemperature.h>
++
++// ------------------------- Konfigūracija (keičiama per platformio.ini -D ...) -------------------------
++#ifndef DS18B20_PIN
++  #define DS18B20_PIN            2      // XIAO ESP32S3: D1 = GPIO2
++#endif
++#ifndef TEMP_SAMPLE_MIN
++  #define TEMP_SAMPLE_MIN        10     // matavimo intervalas, min
++#endif
++#ifndef TEMP_REPORT_MIN
++  #define TEMP_REPORT_MIN        60     // siuntimo intervalas, min
++#endif
++#ifndef TEMP_FIRST_SAMPLE_SEC
++  #define TEMP_FIRST_SAMPLE_SEC  15     // pirmas matavimas po įjungimo, s
++#endif
++#ifndef TEMP_DECIMALS
++  #define TEMP_DECIMALS          1      // skaičių po kablelio žinutėje
++#endif
++#ifndef TEMP_MSG_PREFIX
++  #define TEMP_MSG_PREFIX        ""     // pvz. '"T:"' -> "T:21.5;21.6;..."
++#endif
++#ifndef TEMP_ERR_TEXT
++  #define TEMP_ERR_TEXT          "ERR"  // įrašoma vietoj vertės, jei jutiklis neatsakė
++#endif
++
++#define TEMP_MAX_SAMPLES   ((TEMP_REPORT_MIN / TEMP_SAMPLE_MIN) + 2)   // atsarga
++#define TEMP_CONVERT_MS    800          // 12-bit konversija trunka iki 750 ms
++
++class TempReporter {
++  OneWire _ow;
++  DallasTemperature _ds;
++  float _samples[TEMP_MAX_SAMPLES];
++  uint8_t _count;
++  unsigned long _next_sample;     // millis()
++  unsigned long _next_report;     // millis()
++  unsigned long _convert_ready;   // millis(), 0 = konversija nevyksta
++  bool _report_ready;
++  float _last_temp;
++  uint8_t _num_devices;
++
++  static bool passed(unsigned long t) { return (long)(millis() - t) >= 0; }
++
++  void startConversion() {
++    if (_ds.getDeviceCount() == 0) {   // jutiklis galėjo būti prijungtas vėliau
++      _ds.begin();
++      _ds.setResolution(12);
++      _ds.setWaitForConversion(false);
++      _num_devices = _ds.getDeviceCount();
++    }
++    _ds.requestTemperatures();         // neblokuojantis režimas
++    _convert_ready = millis() + TEMP_CONVERT_MS;
++    if (_convert_ready == 0) _convert_ready = 1;
++  }
++
++  void finishConversion() {
++    _convert_ready = 0;
++    float t = _ds.getTempCByIndex(0);
++    if (t == DEVICE_DISCONNECTED_C || t < -55.0f || t > 125.0f || t == 85.0f) {
++      // 85.0 = DS18B20 power-on reikšmė (konversija neįvyko)
++      t = NAN;
++    }
++    _last_temp = t;
++    if (_count < TEMP_MAX_SAMPLES) {
++      _samples[_count++] = t;
++    } else {  // apsauga: perstumiam, paliekam naujausias
++      memmove(&_samples[0], &_samples[1], sizeof(float) * (TEMP_MAX_SAMPLES - 1));
++      _samples[TEMP_MAX_SAMPLES - 1] = t;
++    }
++    Serial.printf("[TEMP] matavimas #%d: ", _count);
++    if (isnan(t)) Serial.println(TEMP_ERR_TEXT); else Serial.printf("%.2f C\n", t);
++  }
++
++public:
++  TempReporter() : _ow(DS18B20_PIN), _ds(&_ow), _count(0), _next_sample(0), _next_report(0),
++                   _convert_ready(0), _report_ready(false), _last_temp(NAN), _num_devices(0) { }
++
++  void begin() {
++    _ds.begin();
++    _ds.setResolution(12);
++    _ds.setWaitForConversion(false);
++    _num_devices = _ds.getDeviceCount();
++    Serial.printf("[TEMP] DS18B20 ant GPIO%d, rasta jutikliu: %d\n", DS18B20_PIN, _num_devices);
++
++    unsigned long now = millis();
++    _next_sample = now + (unsigned long)TEMP_FIRST_SAMPLE_SEC * 1000UL;
++    // pirma ataskaita — praėjus TEMP_REPORT_MIN nuo pirmo matavimo (t.y. 1 val.), su tuo, kas surinkta
++    _next_report = _next_sample + (unsigned long)TEMP_REPORT_MIN * 60000UL - 5000UL;
++  }
++
++  // kviesti iš MyMesh::loop()
++  void loop() {
++    if (_convert_ready && passed(_convert_ready)) {
++      finishConversion();
++    }
++    // ataskaitą ruošiam tik tada, kai nevyksta konversija (kad neprarastume matavimo).
++    // Tikrinama PRIEŠ naują matavimą, kad 60-os min. matavimas patektų jau į kitą valandą.
++    if (_convert_ready == 0 && passed(_next_report)) {
++      _next_report += (unsigned long)TEMP_REPORT_MIN * 60000UL;
++      if (_count > 0) _report_ready = true;
++    }
++    if (_convert_ready == 0 && passed(_next_sample)) {
++      startConversion();
++      _next_sample += (unsigned long)TEMP_SAMPLE_MIN * 60000UL;
++    }
++  }
++
++  bool isBusy() const { return _convert_ready != 0; }   // nemiegoti konversijos metu
++  bool hasReport() const { return _report_ready; }
++
++  // suformuoja žinutę ir išvalo buferį. Grąžina teksto ilgį.
++  int takeReport(char* dest, int dest_size) {
++    int n = snprintf(dest, dest_size, "%s", TEMP_MSG_PREFIX);
++    for (int i = 0; i < _count && n < dest_size - 1; i++) {
++      if (i > 0) n += snprintf(&dest[n], dest_size - n, ";");
++      if (isnan(_samples[i])) {
++        n += snprintf(&dest[n], dest_size - n, "%s", TEMP_ERR_TEXT);
++      } else {
++        n += snprintf(&dest[n], dest_size - n, "%.*f", TEMP_DECIMALS, _samples[i]);
++      }
++    }
++    if (n >= dest_size) n = dest_size - 1;
++    _count = 0;
++    _report_ready = false;
++    return n;
++  }
++
++  // rankinis siuntimas per CLI ("temp send")
++  void forceReport() { if (_count > 0) _report_ready = true; }
++
++  // CLI: "temp" — būsenos santrauka
++  void formatStatus(char* reply, int size) {
++    int n = snprintf(reply, size, "jut:%d pask:", _num_devices);
++    if (isnan(_last_temp)) n += snprintf(&reply[n], size - n, "%s", TEMP_ERR_TEXT);
++    else n += snprintf(&reply[n], size - n, "%.2f", _last_temp);
++    n += snprintf(&reply[n], size - n, " buf(%d):", _count);
++    for (int i = 0; i < _count && n < size - 8; i++) {
++      if (i > 0) n += snprintf(&reply[n], size - n, ";");
++      if (isnan(_samples[i])) n += snprintf(&reply[n], size - n, "%s", TEMP_ERR_TEXT);
++      else n += snprintf(&reply[n], size - n, "%.*f", TEMP_DECIMALS, _samples[i]);
++    }
++    long left = (long)(_next_report - millis()) / 1000;
++    if (n < size - 16) snprintf(&reply[n], size - n, " siunt.po:%lds", left < 0 ? 0 : left);
++  }
++};
+diff --git a/variants/xiao_s3_wio/platformio.ini b/variants/xiao_s3_wio/platformio.ini
+index 5a2ef10617304cb74fafa7dead7ef5337786d5d4..da79cd21dd9ede0d5a97d34500d152b2f250c4e5 100644
+--- a/variants/xiao_s3_wio/platformio.ini
++++ b/variants/xiao_s3_wio/platformio.ini
+@@ -53,6 +53,45 @@ lib_deps =
+   ${Xiao_S3_WIO.lib_deps}
+   ${esp32_ota.lib_deps}
+ 
++; ---------------------------------------------------------------------------
++; Repeater + DS18B20 temperatūra -> DM companion'ui ir kanalui #meshtemp kas valandą
++; (matavimai kas 10 min, vertės atskirtos kabliataškiais)
++; ---------------------------------------------------------------------------
++[env:Xiao_S3_WIO_repeater_temp]
++extends = Xiao_S3_WIO
++build_src_filter = ${Xiao_S3_WIO.build_src_filter}
++  +<../examples/simple_repeater/*.cpp>
++build_flags =
++  ${Xiao_S3_WIO.build_flags}
++  -D ADVERT_NAME='"XiaoS3 Temp Rep"'
++  -D ADVERT_LAT=0.0
++  -D ADVERT_LON=0.0
++  -D ADMIN_PASSWORD='"pakeisk_slaptazodi"'
++  -D MAX_NEIGHBOURS=50
++  ; --- temperatūros ataskaita ---
++  -D WITH_TEMP_REPORT=1
++  ; --- pasirinkite siuntimo metodus: 1=ijungta, 0=isjungta ---
++  -D TEMP_SEND_DM=1
++  -D TEMP_SEND_CHANNEL=1
++  -D TEMP_DEST_NAME='"Kompaniono Vardas"'
++  -D TEMP_DEST_PUBKEY='"<PUBKEY>"'
++  -D TEMP_CHANNEL_NAME='"#meshtemp"'
++  -D TEMP_CHANNEL_KEY='"54340995a7d029cd85c6fc2f82bd6520"'
++  -D DS18B20_PIN=2             ; XIAO D1 = GPIO2
++  -D TEMP_SAMPLE_MIN=10        ; matuoti kas 10 min
++  -D TEMP_REPORT_MIN=60        ; siųsti kas 60 min
++  -D TEMP_FIRST_SAMPLE_SEC=15  ; pirmas matavimas 15 s po įjungimo
++  -D TEMP_DECIMALS=1           ; 21.5 (2 -> 21.56)
++  -D TEMP_MAX_ATTEMPTS=3       ; bandymai, jei negautas ACK (1..4)
++;  -D TEMP_MSG_PREFIX='"T:"'   ; neprivaloma: žinutės pradžia, pvz. "T:21.5;21.6;..."
++;  -D MESH_PACKET_LOGGING=1
++;  -D MESH_DEBUG=1
++lib_deps =
++  ${Xiao_S3_WIO.lib_deps}
++  ${esp32_ota.lib_deps}
++  paulstoffregen/OneWire @ ^2.3.8
++  milesburton/DallasTemperature @ ^3.11.0
++
+ ; [env:Xiao_S3_WIO_repeater_bridge_rs232]
+ ; extends = Xiao_S3_WIO
+ ; build_src_filter = ${Xiao_S3_WIO.build_src_filter}
