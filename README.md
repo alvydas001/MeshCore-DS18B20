@@ -13,7 +13,7 @@
 
 Siuntimo metodai pasirenkami `platformio.ini`, nustatant `1` arba `0`.
 
-> [!IMPORTANT]
+> [!SVARBU]
 > Pakeitimai parengti pagal oficialų `meshcore-dev/MeshCore`, commit `75b04ef`, firmware `v1.18.0`. Naudojant kitą MeshCore versiją gali reikėti pakeitimus pritaikyti rankiniu būdu.
 
 ## Turinys
