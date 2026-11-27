@@ -8,7 +8,7 @@
 This modification adds **DS18B20 temperature measurement** to the MeshCore `simple_repeater` for the **Seeed Studio XIAO ESP32S3 + Wio-SX1262** (`xiao_s3_wio`). The repeater retains all standard MeshCore functionality and can send buffered measurements:
 
 - as a private encrypted message to a specific Companion identified by its public key;
-- to the MeshCore `#meshtemp` channel;
+- to the MeshCore `#temp` channel;
 - through both methods at the same time.
 
 The delivery methods are selected in `platformio.ini` by setting them to `1` or `0`.
@@ -133,8 +133,8 @@ Example configuration:
 -D TEMP_DEST_PUBKEY='"<64-character Companion public key>"'
 
 ; MeshCore channel
--D TEMP_CHANNEL_NAME='"#meshtemp"'
--D TEMP_CHANNEL_KEY='"54340995a7d029cd85c6fc2f82bd6520"'
+-D TEMP_CHANNEL_NAME='"#temp"'
+-D TEMP_CHANNEL_KEY='"<#temp public key>"'
 
 ; DS18B20 and intervals
 -D DS18B20_PIN=2
@@ -258,8 +258,8 @@ time <unix_epoch>
 
 The Companion or another receiver must have a channel with the same:
 
-- name: `#meshtemp`;
-- channel key: `54340995a7d029cd85c6fc2f82bd6520`.
+- name: `#temp`;
+- channel key: `xxxx...xxxx`.
 
 If the channel key does not match, the message cannot be decrypted.
 
@@ -287,7 +287,7 @@ When both delivery methods are enabled, startup and delivery logs should look si
 
 ```text
 [TEMP] DM gavejas: Companion Name (da1c3e9a...)
-[TEMP] kanalas: #meshtemp (54340995a7d029cd85c6fc2f82bd6520), hash=XX
+[TEMP] kanalas: #temp (xxx...xxxx), hash=XX
 [TEMP] DS18B20 ant GPIO2, rasta jutikliu: 1
 [TEMP] matavimas #1: 21.44 C
 [TEMP] issiusta i kanala #meshtemp: 21.4;21.5;21.5;21.6;21.8;21.9
