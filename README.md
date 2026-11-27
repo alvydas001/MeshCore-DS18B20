@@ -8,7 +8,7 @@
 Ši modifikacija prideda **DS18B20 temperatūros matavimą** prie MeshCore `simple_repeater`, skirto **Seeed Studio XIAO ESP32S3 + Wio-SX1262** (`xiao_s3_wio`). Retransliatorius išlaiko įprastas MeshCore funkcijas ir gali siųsti sukauptus matavimus:
 
 - privačia šifruota žinute konkrečiam Companion pagal jo public key;
-- į MeshCore kanalą `#meshtemp`;
+- į MeshCore kanalą, pvz `#temp`;
 - abiem būdais vienu metu.
 
 Siuntimo metodai pasirenkami `platformio.ini`, nustatant `1` arba `0`.
@@ -133,8 +133,8 @@ Pagrindinis konfigūracijos pavyzdys:
 -D TEMP_DEST_PUBKEY='"<64 simbolių Companion public key>"'
 
 ; MeshCore kanalas
--D TEMP_CHANNEL_NAME='"#meshtemp"'
--D TEMP_CHANNEL_KEY='"54340995a7d029cd85c6fc2f82bd6520"'
+-D TEMP_CHANNEL_NAME='"#temp"'
+-D TEMP_CHANNEL_KEY='"<#temp public key>>"'
 
 ; DS18B20 ir intervalai
 -D DS18B20_PIN=2
@@ -186,7 +186,7 @@ Keičiamos tik šios dvi `platformio.ini` eilutės:
 -D TEMP_SEND_CHANNEL=1
 ```
 
-### Siųsti tik į kanalą `#meshtemp`
+### Siųsti tik į kanalą `#temp`
 
 ```ini
 -D TEMP_SEND_DM=0
@@ -258,8 +258,8 @@ time <unix_epoch>
 
 Companion ar kitas gavėjas turi turėti kanalą su tuo pačiu:
 
-- pavadinimu `#meshtemp`;
-- kanalo raktu `54340995a7d029cd85c6fc2f82bd6520`.
+- pavadinimu `#temp`;
+- kanalo raktu `xxxxxxxxx...xxxxxxx`.
 
 Nesutampant kanalo raktui, žinutė nebus iššifruota.
 
