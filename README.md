@@ -287,7 +287,7 @@ Paleidimo metu, kai įjungti abu metodai, turėtų būti matomos panašios eilut
 
 ```text
 [TEMP] DM gavejas: Kompaniono Vardas (da1c3e9a...)
-[TEMP] kanalas: #meshtemp (54340995a7d029cd85c6fc2f82bd6520), hash=XX
+[TEMP] kanalas: #temp (xxx...xxxx), hash=XX
 [TEMP] DS18B20 ant GPIO2, rasta jutikliu: 1
 [TEMP] matavimas #1: 21.44 C
 [TEMP] issiusta i kanala #meshtemp: 21.4;21.5;21.5;21.6;21.8;21.9
